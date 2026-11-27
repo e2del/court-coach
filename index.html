@@ -37,13 +37,15 @@
   #court svg, #courtSide svg { width:100%; max-width:300px; height:auto; display:block; margin:2px auto; }
   .legend { font-size:11px; color:var(--mut); display:flex; gap:12px; justify-content:center; margin-top:4px; }
   .legend i { width:10px; height:10px; border-radius:50%; display:inline-block; margin-right:4px; vertical-align:-1px; }
+  .batt-warn { border-color:var(--err); color:var(--err); font-weight:700; font-size:15px; }
   .ver { font-size:11px; color:var(--mut); font-weight:400; margin-left:6px; }
   body.simple .adv { display:none !important; }
   #btnMode { flex:0 0 auto; min-width:0; padding:6px 12px; font-size:13px; background:#222b38; }
 </style>
 </head>
 <body>
-<h1>🎾 Court Coach <span id="state" class="pill s-off">déconnecté</span><span id="ver" class="ver"></span></h1>
+<h1>🎾 Court Coach <span id="state" class="pill s-off">déconnecté</span> <span id="batt" class="pill s-idle" title="Batterie du robot (dernière lecture)">🔋 ?</span><span id="ver" class="ver"></span></h1>
+<div class="card batt-warn" id="battWarn" hidden></div>
 <div class="row" style="margin:-6px 0 10px"><button id="btnQuick">🎛 Exo rapide</button><button id="btnMode">⚙️ Mode avancé</button></div>
 
 <div class="card" id="quickPanel" style="display:none">
@@ -338,7 +340,7 @@ const BLE={dev:null,wr:null,verified:false,rxbuf:[],
    setDev("🟢 Connecté : "+(this.dev.name||this.dev.id));log("Connecté + notify abonné.","ok");
    await this.send(0x07); keepAwake();   // handshake challenge
  },
- onDisconnect(){ this.verified=false; setDev("⚠️ Déconnecté — tape « Connecter le robot »");
+ onDisconnect(){ this.verified=false; BATT.render(); setDev("⚠️ Déconnecté — tape « Connecter le robot »");
    if(ENGINE.state==="playing"){ ENGINE.pause(); log("⚠️ Robot déconnecté PENDANT le drill — reconnecte puis ▶︎ Next.","err"); }
    else log("Robot déconnecté.","warn"); },
  async send(op,data=[]){ try{ const f=buildFrame(op,data);
@@ -374,7 +376,7 @@ const BLE={dev:null,wr:null,verified:false,rxbuf:[],
    this.send(0x08,[...new TextEncoder().encode(key)]).then(()=>{this.verified=true;
      log("handshake envoyé ✔","ok");enableControls();
      $("btnMotor").disabled=false;enableCfg();
-     this.send(0x10);this.send(0x11);this.send(0x12);});   // compteur balles + batterie + porte
+     this.send(0x10);this.send(0x11);this.send(0x12);BATT.startPolling();});   // compteur balles + batterie + porte
  }catch(e){log("challenge illisible: "+e,"err");}}
 };
 
@@ -408,7 +410,7 @@ const BOT={state:null,ready:true,serving:false,missing:false,_waiters:[],
    if(e)e.textContent="🎾 balles tirées (à vie) : "+n.toLocaleString("fr-FR"); },
  onBattery(d){ if(!d||d.length<1)return; const pct=d[0]; let v=null;
    if(d.length>=5){try{v=new DataView(Uint8Array.from(d.slice(1,5)).buffer).getFloat32(0,true);}catch(e){}}
-   this.batt={pct,v}; this._cfgInfo(); },
+   this.batt={pct,v}; this._cfgInfo(); BATT.update(pct,v); },
  onDoor(d){ if(!d||d.length<1)return; this.doorOpen=d[0]; this._cfgInfo(); },
  _cfgInfo(){ const e=$("cfgInfo"); if(!e)return;
    const b=this.batt?(this.batt.pct+"%"+(this.batt.v?" ("+this.batt.v.toFixed(1)+" V)":"")):"—";
@@ -424,10 +426,52 @@ const BOT={state:null,ready:true,serving:false,missing:false,_waiters:[],
    const code=this.CODES[c0]?c0:(this.CODES[c1]?c1:0);
    if(!code)return;
    log("⚠️ robot: "+this.CODES[code]+" (code "+code+", op 0x"+r.op.toString(16)+")","err");
+   if(code===2008) BATT.flagLow();
    if(code===2006){ this.missing=true; setDev("🟠 Plus de balle");
      if(ENGINE.state==="playing"){ ENGINE.pause();
        log("⚠️ Plus de balle — recharge le chargeur puis ▶︎ Next drill.","err"); } }
  }
+};
+
+/* ===== Batterie : toujours visible en en-tête, mémorisée (localStorage + hub robot/battery)
+   pour savoir AVANT la séance s'il faut charger. Le hub permet au MCP de la rappeler. ===== */
+const BATT={LOW:20,WARN:35,STALE_H:72,POLL_MS:60000,last:null,_iv:null,_warned:false,
+ init(){ try{this.last=JSON.parse(localStorage.getItem("cc_batt")||"null");}catch(e){}
+   this.render(); setInterval(()=>this.render(),60000); },
+ _save(){ try{localStorage.setItem("cc_batt",JSON.stringify(this.last));}catch(e){}
+   if(HUB.url)HUB.put("robot/battery",this.last); },
+ update(pct,v){ this.last={pct,v:v==null?null:+v.toFixed(2),at:Date.now(),low:pct<=this.LOW}; this._save();
+   if(pct<=this.LOW&&!this._warned){this._warned=true;
+     log("🪫 Batterie robot à "+pct+" % — branche-le dès la fin de la séance.","err");}
+   if(pct>this.LOW)this._warned=false;
+   this.render(); },
+ flagLow(){ this.last={...(this.last||{pct:null,v:null}),at:Date.now(),low:true}; this._save(); this.render(); },
+ // Le hub garde la lecture de n'importe quel appareil : on prend la plus récente.
+ async pull(){ try{const r=await fetch(HUB.q("robot/battery"),{cache:"no-store"}).then(x=>x.json());
+   if(r&&r.at&&(!this.last||r.at>this.last.at)){this.last=r;
+     try{localStorage.setItem("cc_batt",JSON.stringify(r));}catch(e){} this.render();}}catch(e){} },
+ startPolling(){ clearInterval(this._iv);
+   this._iv=setInterval(()=>{ if(BLE.verified)BLE.send(0x11).catch(()=>{}); },this.POLL_MS); },
+ ageText(at){ const m=Math.round((Date.now()-at)/60000);
+   if(m<2)return "à l'instant"; if(m<60)return "il y a "+m+" min";
+   const h=Math.round(m/60); if(h<48)return "il y a "+h+" h"; return "il y a "+Math.round(h/24)+" j"; },
+ isLow(){ return !!this.last&&(this.last.low||(this.last.pct!=null&&this.last.pct<=this.LOW)); },
+ render(){ const e=$("batt"),w=$("battWarn"); if(!e)return; const L=this.last;
+   if(!L){ e.textContent="🔋 ?"; e.className="pill s-idle"; e.title="Batterie jamais lue — connecte le robot";
+     w.hidden=true; return; }
+   const live=BLE.verified&&Date.now()-L.at<3*this.POLL_MS;
+   const pct=L.pct==null?"faible":L.pct+" %";
+   const stale=Date.now()-L.at>this.STALE_H*3600e3;
+   e.textContent=(this.isLow()?"🪫 ":"🔋 ")+pct+(live?"":" · "+this.ageText(L.at));
+   e.className="pill "+(this.isLow()?"s-off":(L.pct!=null&&L.pct<=this.WARN)||stale?"s-waiting":"s-playing");
+   e.title="Batterie du robot : "+pct+(L.v?" ("+L.v+" V)":"")+", lue "+this.ageText(L.at);
+   w.hidden=!this.isLow();
+   if(this.isLow()) w.textContent="🪫 Batterie robot "+pct+" (lue "+this.ageText(L.at)+") — charge-le avant la séance.";
+ },
+ // Garde-fou au lancement : batterie basse connue => confirmation.
+ okToPlay(){ if(!this.isLow())return true;
+   return confirm("Batterie robot à "+(this.last.pct==null?"niveau faible":this.last.pct+" %")+
+     " (lue "+this.ageText(this.last.at)+"). La séance risque de s'arrêter. Lancer quand même ?"); },
 };
 
 /* ===== Moteur de session ===== */
@@ -457,6 +501,7 @@ const ENGINE={session:null,i:-1,bi:0,cur:null,state:"off",timer:null,paused:fals
      else{log("reprise — relance la série");this.cur=this.session.drills[this.i];this.playDrill(this.cur);}
      return;}
    if(this.state==="playing")return;
+   if(!BATT.okToPlay())return;
    if(this.i<0)this.i=0;this.cur=this.session.drills[this.i];this.playDrill(this.cur);},
  pause(){if(this.state==="playing"){this.paused=true;setState("paused");log("pause");
    if(BLE.verified&&!$("calib").checked)BLE.send(0x80,[0x01]).catch(()=>{});}},   // stoppe le robot en tir groupé
@@ -783,6 +828,7 @@ const HUB={url:"",tok:"",iv:null,lastCmd:"",
  start(url,tok){this.url=url.replace(/\/$/,"");this.tok=tok;clearInterval(this.iv);
    if(!this.url){log("Hub désactivé (mode local).");return;}
    this.iv=setInterval(()=>this.poll(),1000);log("Hub activé: "+this.url,"ok");
+   BATT.pull();
    pullDrills();},   // charge biblio + séance active à l'ouverture
  q(path){return this.url+"/"+path+".json"+(this.tok?("?auth="+encodeURIComponent(this.tok)):"");},
  async put(path,val){try{await fetch(this.q(path),{method:"PUT",body:JSON.stringify(val)});}catch(e){}},
@@ -1016,8 +1062,9 @@ $("drills").value=JSON.stringify({name:"Séance demo",drills:[
  {name:"Revers lifté",repeat:2,pause_after_s:20,balls:[
    {speed:6,arc:35,spin:"topspin",rotationSpeed:3,dropPoint:-6,interval_s:2.5,tag:"backhand"}]}
 ]},null,2);
-const APP_VERSION="v3.6 · 2026-11-01";   // bump à chaque modif
+const APP_VERSION="v3.7 · 2026-11-27";   // bump à chaque modif
 $("ver").textContent=APP_VERSION;
+BATT.init();
 LOG.load(); LOG.render();
 log("───── session "+new Date().toLocaleString()+" ─────");
 log("Court Coach "+APP_VERSION+" — prêt. Connecte le robot, charge des drills, puis ▶︎ Next.");
